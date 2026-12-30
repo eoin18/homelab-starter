@@ -28,11 +28,12 @@ def _kv_key(v): return v.split('=', 1)[0]
 def _dev_key(v): parts = v.split(':'); return parts[1] if len(parts) > 1 else parts[0]
 def _host_key(v): return re.split('[:=]', v, 1)[0]
 def _self(v): return v
+def _tmpfs_key(v): return v.split(':', 1)[0]   # --tmpfs /path[:options]: one per path
 MULTI = {'-e': _env_key, '-v': _vol_key, '-p': _port_key, '--label': _kv_key, '--device': _dev_key, '--add-host': _host_key,
-         '--cap-add': _self, '--cap-drop': _self, '--security-opt': _self, '--log-opt': _kv_key, '--tmpfs': _vol_key,
+         '--cap-add': _self, '--cap-drop': _self, '--security-opt': _self, '--log-opt': _kv_key, '--tmpfs': _tmpfs_key,
          '--sysctl': _kv_key, '--ulimit': _kv_key, '--group-add': _self, '--dns': _self, '--mount': _self}
 SINGLE = {'--name', '--restart', '--network', '--user', '--shm-size', '--log-driver', '--hostname', '--entrypoint', '--workdir',
-          '--memory', '--cpus', '--pid', '--ipc', '--stop-timeout', '--stop-signal', '--health-cmd', '--health-interval',
+          '--memory', '--cpus', '--pids-limit', '--pid', '--ipc', '--stop-timeout', '--stop-signal', '--health-cmd', '--health-interval',
           '--health-timeout', '--health-retries', '--health-start-period', '--runtime', '--gpus', '--platform', '--pull'}
 BOOL = {'-d', '--detach', '--privileged', '--init', '--rm', '-i', '-t', '-it', '--read-only', '--no-healthcheck'}
 ALIAS = {'--env': '-e', '--volume': '-v', '--publish': '-p', '-l': '--label', '--net': '--network', '-u': '--user',
@@ -105,7 +106,15 @@ def _normval(f, v):
     if f == '-p' and '/' not in v: return v + '/tcp'
     if f == '--security-opt': return v.replace('apparmor:', 'apparmor=', 1)
     if f == '--health-cmd': return v.strip()
+    if f == '--memory': return str(_bytes(v))
+    if f == '--cpus': return f'{float(v):g}'
     return v
+
+
+def _bytes(v):   # docker's --memory units: b, k, m, g (case-insensitive, optional trailing b)
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([bkmg]?)b?', str(v).strip().lower())
+    if not m: return v
+    return int(float(m.group(1)) * {'': 1, 'b': 1, 'k': 1024, 'm': 1024 ** 2, 'g': 1024 ** 3}[m.group(2)])
 
 
 # ---------- overrides ----------
@@ -180,6 +189,13 @@ def from_container(name):
                 if hcfg.get(k): s.set(f, f"{hcfg[k] // 1000000000}s")
             if hcfg.get('Retries'): s.set('--health-retries', str(hcfg['Retries']))
     if hc.get('Privileged'): s.set('--privileged', True)
+    if hc.get('ReadonlyRootfs'): s.set('--read-only', True)
+    for p, o in (hc.get('Tmpfs') or {}).items(): s.set('--tmpfs', f'{p}:{o}' if o else p)
+    if hc.get('Memory'):
+        b = hc['Memory']
+        s.set('--memory', next((f'{b // u}{n}' for u, n in ((1024 ** 3, 'g'), (1024 ** 2, 'm'), (1024, 'k')) if b % u == 0), str(b)))
+    if hc.get('NanoCpus'): s.set('--cpus', f"{hc['NanoCpus'] / 1e9:g}")
+    if (hc.get('PidsLimit') or 0) > 0: s.set('--pids-limit', str(hc['PidsLimit']))
     if hc.get('Init'): s.set('--init', True)
     for o in hc.get('SecurityOpt') or []: s.set('--security-opt', o.replace('apparmor:', 'apparmor=', 1))
     lc = hc.get('LogConfig') or {}
